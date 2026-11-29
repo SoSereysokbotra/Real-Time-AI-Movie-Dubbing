@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Angkoro — Live English → Khmer Movie Dub Player</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --surface: #161b22;
+      --surface-2: #1f2630;
+      --border: #30363d;
+      --text: #f0f6fc;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --accent-hover: #2ea043;
+      --warn: #d29922;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Khmer", "Khmer OS System", sans-serif;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1000px; margin: 0 auto; padding: 20px 18px 40px; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 12px; margin-bottom: 16px;
+    }
+    h1 { font-size: 1.25rem; margin: 0; font-weight: 600; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 0.8rem; background: var(--surface-2); border: 1px solid var(--border);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
+    .dot.ready { background: var(--accent); }
+    .dot.error { background: var(--danger); }
+
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: end;
+      background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
+      padding: 14px; margin-bottom: 16px;
+    }
+    .field { display: flex; flex-direction: column; gap: 4px; min-width: 160px; }
+    label { font-size: 0.78rem; color: var(--muted); }
+    select, input[type="range"] {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 7px 10px; font-size: 0.9rem;
+    }
+    button {
+      border: none; border-radius: 7px; padding: 9px 18px; font-size: 0.92rem; font-weight: 600;
+      cursor: pointer; background: var(--accent); color: #07120a; transition: background 0.15s;
+    }
+    button:hover:not(:disabled) { background: var(--accent-hover); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.stop { background: #30363d; color: var(--text); }
+    button.stop:hover:not(:disabled) { background: #3c444d; }
+
+    .stage {
+      position: relative; background: #000; border-radius: 12px; overflow: hidden;
+      border: 1px solid var(--border); aspect-ratio: 16 / 9;
+    }
+    video { width: 100%; height: 100%; display: block; object-fit: contain; }
+
+    .buffer-overlay {
+      position: absolute; inset: 0; background: rgba(13, 17, 23, 0.82);
+      display: none; flex-direction: column; justify-content: center; align-items: center;
+      gap: 12px; padding: 24px; text-align: center;
+    }
+    .buffer-overlay.active { display: flex; }
+    .progress-track {
+      width: min(340px, 80%); height: 8px; background: var(--surface-2);
+      border-radius: 999px; overflow: hidden; border: 1px solid var(--border);
+    }
+    .progress-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s; }
+
+    .subtitle-box {
+      position: absolute; left: 50%; bottom: 20px; transform: translateX(-50%);
+      max-width: 88%; text-align: center; pointer-events: none;
+      display: flex; flex-direction: column; align-items: center; gap: 4px;
+    }
+    .sub-pill {
+      display: none; padding: 8px 16px; border-radius: 8px;
+      background: rgba(10, 14, 20, 0.84); border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(4px);
+    }
+    .sub-pill.visible { display: block; }
+    .sub-pill.fallback { border-color: var(--warn); }
+    .sub-km { font-size: 1.35rem; font-weight: 600; color: #fff; }
+    .sub-en { font-size: 0.85rem; color: #c9d1d9; margin-top: 2px; }
+    .sub-tag { font-size: 0.7rem; text-transform: uppercase; letter-spacing: 0.04em; color: var(--accent); }
+    .sub-pill.fallback .sub-tag { color: var(--warn); }
+
+    .metrics {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px;
+      margin-top: 14px;
+    }
+    .metric {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+    }
+    .metric .k { font-size: 0.74rem; color: var(--muted); }
+    .metric .v { font-size: 1.05rem; font-weight: 600; margin-top: 2px; }
+
+    .log-panel {
+      margin-top: 14px; background: var(--surface); border: 1px solid var(--border);
+      border-radius: 10px; padding: 12px; max-height: 220px; overflow-y: auto;
+      font-size: 0.84rem;
+    }
+    .log-row { padding: 4px 0; border-bottom: 1px solid rgba(48, 54, 61, 0.5); }
+    .log-row:last-child { border-bottom: none; }
+    .tier-badge {
+      display: inline-block; font-size: 0.72rem; padding: 1px 6px; border-radius: 4px;
+      margin-right: 6px; background: rgba(63, 185, 80, 0.16); color: var(--accent);
+    }
+    .tier-badge.fallback { background: rgba(210, 153, 34, 0.18); color: var(--warn); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Angkoro — Live Khmer Movie Dub Player</h1>
+      <div class="badge"><span id="health-dot" class="dot"></span><span id="health-text">Checking server...</span></div>
+    </header>
+
+    <div class="controls">
+      <div class="field">
+        <label for="clip-select">Video clip</label>
+        <select id="clip-select"></select>
+      </div>
+      <div class="field">
+        <label for="tts-select">TTS Engine</label>
+        <select id="tts-select">
+          <option value="edge" selected>Live Khmer edge-tts</option>
+          <option value="synthetic">Fast Synthetic Demo (Offline)</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="delay-range">Pre-roll buffer: <span id="delay-label">4.5s</span></label>
+        <input id="delay-range" type="range" min="3.5" max="6.0" step="0.5" value="4.5" />
+      </div>
+      <button id="play-btn">Play Khmer Dub</button>
+      <button id="stop-btn" class="stop" disabled>Stop</button>
+    </div>
+
+    <div class="stage">
+      <video id="video" muted playsinline preload="metadata"></video>
+
+      <div id="buffer-overlay" class="buffer-overlay">
+        <div id="buffer-title" style="font-size: 1.05rem; font-weight: 600;">Buffering live Khmer dub...</div>
+        <div class="progress-track"><div id="buffer-bar" class="progress-fill"></div></div>
+        <div id="buffer-detail" style="font-size: 0.85rem; color: var(--muted);">0.0s / 4.5s</div>
+      </div>
+
+      <div class="subtitle-box">
+        <div id="sub-pill" class="sub-pill">
+          <div id="sub-tag" class="sub-tag">Khmer Dub</div>
+          <div id="sub-km" class="sub-km"></div>
+          <div id="sub-en" class="sub-en"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="metrics">
+      <div class="metric"><div class="k">Player State</div><div id="m-state" class="v">Idle</div></div>
+      <div class="metric"><div class="k">Playback / Buffered</div><div id="m-pos" class="v">0.0s / 0.0s</div></div>
+      <div class="metric"><div class="k">A/V Sync Offset</div><div id="m-sync" class="v">0 ms</div></div>
+      <div class="metric"><div class="k">Dubbed vs Fallback</div><div id="m-counts" class="v">0 dubbed / 0 sub</div></div>
+    </div>
+
+    <div id="log-panel" class="log-panel">
+      <div style="color: var(--muted);">Press <strong>Play Khmer Dub</strong> to start streaming live Khmer audio and subtitles.</div>
+    </div>
+  </div>
+
+  <script>
+    const clipSelect = document.getElementById("clip-select");
+    const ttsSelect = document.getElementById("tts-select");
+    const delayRange = document.getElementById("delay-range");
+    const delayLabel = document.getElementById("delay-label");
+    const playBtn = document.getElementById("play-btn");
+    const stopBtn = document.getElementById("stop-btn");
+    const video = document.getElementById("video");
+    const bufferOverlay = document.getElementById("buffer-overlay");
+    const bufferTitle = document.getElementById("buffer-title");
+    const bufferBar = document.getElementById("buffer-bar");
+    const bufferDetail = document.getElementById("buffer-detail");
+    const subPill = document.getElementById("sub-pill");
+    const subTag = document.getElementById("sub-tag");
+    const subKm = document.getElementById("sub-km");
+    const subEn = document.getElementById("sub-en");
+    const healthDot = document.getElementById("health-dot");
+    const healthText = document.getElementById("health-text");
+    const mState = document.getElementById("m-state");
+    const mPos = document.getElementById("m-pos");
+    const mSync = document.getElementById("m-sync");
+    const mCounts = document.getElementById("m-counts");
+    const logPanel = document.getElementById("log-panel");
+
+    let ws = null;
+    let audioCtx = null;
+    let pendingAudioMeta = null;
+    let queuedBuffers = [];
+    let activeSources = [];
+    let subtitles = [];
+    let playStarted = false;
+    let audioOrigin = 0;
+    let bufferedSec = 0;
+    let targetBufferSec = 4.5;
+    let dubbedCount = 0;
+    let fallbackCount = 0;
+    let rafId = null;
+
+    delayRange.addEventListener("input", () => {
+      delayLabel.textContent = `${parseFloat(delayRange.value).toFixed(1)}s`;
+    });
+
+    let healthPollTimer = null;
+
+    async function refreshHealth() {
+      const hRes = await fetch("/api/health");
+      const health = await hRes.json();
+      if (health.models_ready) {
+        healthDot.className = "dot ready";
+        healthText.textContent = "Server & GPU Models Ready";
+        if (healthPollTimer) { clearInterval(healthPollTimer); healthPollTimer = null; }
+      } else {
+        healthDot.className = "dot";
+        healthText.textContent = "Server Up — Loading GPU Models...";
+        if (!healthPollTimer) {
+          healthPollTimer = setInterval(() => { refreshHealth().catch(() => {}); }, 2000);
+        }
+      }
+      return health;
+    }
+
+    async function loadServerInfo() {
+      try {
+        const [, cRes] = await Promise.all([refreshHealth(), fetch("/api/clips")]);
+        const clips = await cRes.json();
+
+        clipSelect.innerHTML = "";
+        for (const c of clips) {
+          const opt = document.createElement("option");
+          opt.value = c.name;
+          const tags = [c.duration_sec ? `${c.duration_sec.toFixed(0)}s` : null, c.has_bg ? "M&E ready" : null]
+            .filter(Boolean).join(", ");
+          opt.textContent = tags ? `${c.name} (${tags})` : c.name;
+          clipSelect.appendChild(opt);
+        }
+        if (clips.some(c => c.name === "clip2_movie_30s")) {
+          clipSelect.value = "clip2_movie_30s";
+        }
+        if (clipSelect.value) {
+          video.src = `/api/video/${encodeURIComponent(clipSelect.value)}`;
+        }
+      } catch (err) {
+        healthDot.className = "dot error";
+        healthText.textContent = "Server unreachable";
+      }
+    }
+
+    clipSelect.addEventListener("change", () => {
+      stopPlayback();
+      video.src = `/api/video/${encodeURIComponent(clipSelect.value)}`;
+    });
+
+    function appendLog(html) {
+      const div = document.createElement("div");
+      div.className = "log-row";
+      div.innerHTML = html;
+      logPanel.prepend(div);
+    }
+
+    function scheduleBuffer(audioBuf, startSec) {
+      if (!playStarted) {
+        queuedBuffers.push({ audioBuf, startSec });
+        return;
+      }
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(audioCtx.destination);
+      src.start(audioOrigin + startSec);
+      activeSources.push(src);
+    }
+
+    async function startSyncedPlayback() {
+      if (playStarted) return;
+      playStarted = true;
+      bufferOverlay.classList.remove("active");
+      mState.textContent = "Playing";
+
+      if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
+      video.currentTime = 0;
+      await video.play().catch(() => {});
+      // Lock Web Audio origin strictly to the moment HTML5 video advances frame 0.
+      audioOrigin = audioCtx.currentTime - video.currentTime;
+
+      for (const item of queuedBuffers) {
+        scheduleBuffer(item.audioBuf, item.startSec);
+      }
+      queuedBuffers = [];
+      startTickLoop();
+    }
+
+    function startTickLoop() {
+      cancelAnimationFrame(rafId);
+      function tick() {
+        if (!playStarted) return;
+        const t = video.currentTime;
+        const audioElapsed = Math.max(0, audioCtx.currentTime - audioOrigin);
+        const diffMs = Math.round((t - audioElapsed) * 1000);
+        mPos.textContent = `${t.toFixed(1)}s / ${bufferedSec.toFixed(1)}s`;
+        mSync.textContent = `${diffMs >= 0 ? "+" : ""}${diffMs} ms`;
+
+        const active = subtitles.findLast ? subtitles.findLast(s => t >= s.start && t <= s.end + 0.35)
+          : [...subtitles].reverse().find(s => t >= s.start && t <= s.end + 0.35);
+
+        if (active) {
+          subPill.classList.add("visible");
+          subPill.classList.toggle("fallback", !!active.subtitle_only);
+          subTag.textContent = active.subtitle_only ? "Original Audio + Subtitle Fallback" : "Khmer Dub Active";
+          subKm.textContent = active.text_km;
+          subEn.textContent = active.text_en;
+        } else {
+          subPill.classList.remove("visible");
+        }
+
+        if (!video.ended) {
+          rafId = requestAnimationFrame(tick);
+        } else {
+          mState.textContent = "Finished";
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    }
+
+    function stopPlayback() {
+      playStarted = false;
+      cancelAnimationFrame(rafId);
+      if (ws) { try { ws.close(); } catch (_) {} ws = null; }
+      for (const s of activeSources) { try { s.stop(); } catch (_) {} }
+      activeSources = [];
+      queuedBuffers = [];
+      subtitles = [];
+      pendingAudioMeta = null;
+      bufferedSec = 0;
+      dubbedCount = 0;
+      fallbackCount = 0;
+      video.pause();
+      video.currentTime = 0;
+      bufferOverlay.classList.remove("active");
+      subPill.classList.remove("visible");
+      playBtn.disabled = false;
+      stopBtn.disabled = true;
+      mState.textContent = "Idle";
+      mPos.textContent = "0.0s / 0.0s";
+      mSync.textContent = "0 ms";
+      mCounts.textContent = "0 dubbed / 0 sub";
+    }
+
+    playBtn.addEventListener("click", async () => {
+      const clip = clipSelect.value;
+      if (!clip) return;
+      stopPlayback();
+
+      playBtn.disabled = true;
+      stopBtn.disabled = false;
+      targetBufferSec = parseFloat(delayRange.value);
+      mState.textContent = "Buffering...";
+      bufferTitle.textContent = "Buffering live Khmer dub...";
+      bufferBar.style.width = "0%";
+      bufferDetail.textContent = `0.0s / ${targetBufferSec.toFixed(1)}s`;
+      bufferOverlay.classList.add("active");
+      logPanel.innerHTML = "";
+
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!audioCtx || audioCtx.state === "closed") {
+        audioCtx = new AudioCtx({ sampleRate: 48000 });
+      } else if (audioCtx.state === "suspended") {
+        await audioCtx.resume();
+      }
+
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const wsUrl = `${proto}://${location.host}/ws/dub/${encodeURIComponent(clip)}?buffer_delay=${targetBufferSec}&tts=${encodeURIComponent(ttsSelect.value)}`;
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+
+      ws.onmessage = async (ev) => {
+        if (typeof ev.data === "string") {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "init") {
+            targetBufferSec = msg.buffer_delay_sec;
+            appendLog(`Started live stream for <strong>${msg.clip}</strong> (${msg.duration_sec.toFixed(1)}s, buffer ${targetBufferSec.toFixed(1)}s).`);
+          } else if (msg.type === "subtitle") {
+            subtitles.push(msg);
+            if (msg.subtitle_only) fallbackCount += 1;
+            else dubbedCount += 1;
+            mCounts.textContent = `${dubbedCount} dubbed / ${fallbackCount} sub`;
+            const cls = msg.subtitle_only ? "tier-badge fallback" : "tier-badge";
+            const label = msg.subtitle_only ? "SUB FALLBACK" : "DUBBED";
+            appendLog(`<span class="${cls}">${label}</span>[${msg.start.toFixed(2)}s] <strong>${msg.text_km}</strong> <span style="color:var(--muted)">(${msg.text_en})</span>`);
+          } else if (msg.type === "buffering") {
+            bufferedSec = msg.buffered_sec;
+            const pct = Math.min(100, Math.round((msg.buffered_sec / Math.max(msg.target_sec, 0.1)) * 100));
+            bufferBar.style.width = `${pct}%`;
+            bufferDetail.textContent = `${msg.buffered_sec.toFixed(1)}s / ${msg.target_sec.toFixed(1)}s`;
+            mPos.textContent = `0.0s / ${bufferedSec.toFixed(1)}s`;
+          } else if (msg.type === "ready") {
+            bufferedSec = Math.max(bufferedSec, msg.buffered_sec);
+            bufferBar.style.width = "100%";
+            await startSyncedPlayback();
+          } else if (msg.type === "audio_chunk") {
+            pendingAudioMeta = msg;
+          } else if (msg.type === "done") {
+            appendLog(`<strong>Stream finished:</strong> ${msg.dubbed_count}/${msg.clauses_total} dubbed, ${msg.subtitle_fallback_count} fallback subtitles, drift ${msg.drift_ms.toFixed(3)} ms.`);
+          } else if (msg.type === "error") {
+            mState.textContent = "Error";
+            appendLog(`<span style="color:var(--danger)">Error: ${msg.message}</span>`);
+            bufferOverlay.classList.remove("active");
+          }
+        } else if (ev.data instanceof ArrayBuffer && pendingAudioMeta) {
+          const meta = pendingAudioMeta;
+          pendingAudioMeta = null;
+          const pcm16 = new Int16Array(ev.data);
+          const nFrames = Math.floor(pcm16.length / meta.channels);
+          const buf = audioCtx.createBuffer(meta.channels, nFrames, meta.sample_rate);
+          const ch0 = buf.getChannelData(0);
+          const ch1 = meta.channels > 1 ? buf.getChannelData(1) : ch0;
+          for (let i = 0; i < nFrames; i++) {
+            ch0[i] = pcm16[i * meta.channels] / 32768.0;
+            if (meta.channels > 1) {
+              ch1[i] = pcm16[i * meta.channels + 1] / 32768.0;
+            }
+          }
+          bufferedSec = Math.max(bufferedSec, meta.end);
+          scheduleBuffer(buf, meta.start);
+        }
+      };
+
+      ws.onclose = () => {
+        if (!playStarted) {
+          playBtn.disabled = false;
+          stopBtn.disabled = true;
+          bufferOverlay.classList.remove("active");
+        }
+      };
+    });
+
+    stopBtn.addEventListener("click", stopPlayback);
+    loadServerInfo();
+  </script>
+</body>
+</html>
