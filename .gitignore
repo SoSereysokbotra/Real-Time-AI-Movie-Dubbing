@@ -1,0 +1,39 @@
+# Python virtual environments & bytecode
+.venv/
+.venv_clone/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Secrets & environment config
+.env
+.env.*
+
+# Pipeline outputs & scratch artifacts
+output/
+tmp/
+*.log
+
+# Large media & model weights
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.wav
+*.mp3
+*.flac
+*.aac
+*.m4a
+*.ogg
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.onnx
+
+# OS & editor files
+.DS_Store
+Thumbs.db
