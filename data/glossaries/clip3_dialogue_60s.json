@@ -1,0 +1,11 @@
+{
+  "terms": {
+    "Celia": "សេលៀ",
+    "Thom": "ថម",
+    "robotics": "រ៉ូបូទិក",
+    "space": "អវកាស"
+  },
+  "relationships": {
+    "default": "បង/អូន or គ្នា/ឯង (close friends arguing; spoken colloquial Khmer)"
+  }
+}
