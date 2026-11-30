@@ -7,7 +7,7 @@ Read this whole file before writing any code. If a rule blocks you, stop and ask
 
 ## 1. Start of every session
 
-1. Read [PROGRESS.md](PROGRESS.md) to see which phase and step we are on, and skim [ISSUES.md](ISSUES.md) so past root causes are not repeated.
+1. Read [PROGRESS.md](PROGRESS.md) to see which phase and step we are on, and skim [ISSUES.md](ISSUES.md) (and [HANDOFF.md](HANDOFF.md) when starting from a prior agent) so past root causes are not repeated.
 2. Read that phase in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md), including its **Exit Criteria**.
 3. Work on **one step at a time**. Do not start a later phase until the current phase's exit criteria pass.
 4. When you finish a step, update PROGRESS.md (tick the box + one line in the log).

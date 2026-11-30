@@ -1,6 +1,9 @@
 @AGENTS.md
+@HANDOFF.md
 
 ## Claude Code specifics
+
+- Start by reading [HANDOFF.md](HANDOFF.md), [PROGRESS.md](PROGRESS.md), and [ISSUES.md](ISSUES.md) so you have full context from the prior agent session.
 
 Project skills in `.claude/skills/` — use them:
 
