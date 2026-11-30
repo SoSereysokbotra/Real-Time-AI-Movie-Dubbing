@@ -768,14 +768,33 @@ class StreamRunSummary:
     events: list[PlaybackEvent]
 
 
+def trim_tts_silence(
+    audio: np.ndarray,
+    sample_rate: int = config.MIX_SAMPLE_RATE,
+    threshold: float = 0.008,
+    pad_ms: int = 20,
+) -> np.ndarray:
+    """Trim dead leading/trailing MP3 silence from edge-tts while keeping a short safety pad."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    active = np.flatnonzero(np.abs(arr) > threshold)
+    if active.size == 0:
+        return arr
+    pad = int(round(sample_rate * pad_ms / 1000.0))
+    start = max(0, int(active[0]) - pad)
+    end = min(len(arr), int(active[-1]) + 1 + pad)
+    return np.ascontiguousarray(arr[start:end], dtype=np.float32)
+
+
 async def _synthesize_edge_48k(
     spoken_text: str,
     voice: str = config.TTS_DEFAULT_VOICE,
     rate: str = config.TTS_DEFAULT_RATE,
     pitch: str = config.TTS_DEFAULT_PITCH,
-    max_attempts: int = 2,
+    max_attempts: int = 3,
 ) -> np.ndarray:
-    """Synthesize Khmer speech via edge-tts and decode to 48 kHz mono float32 PCM."""
+    """Synthesize Khmer speech via edge-tts and decode to trimmed 48 kHz mono float32 PCM."""
     import aiohttp
     import edge_tts
 
@@ -804,14 +823,14 @@ async def _synthesize_edge_48k(
                 if sr != config.MIX_SAMPLE_RATE:
                     raise RuntimeError(f"[deadline] decoded TTS sample rate {sr} != {config.MIX_SAMPLE_RATE}")
                 mono = audio.mean(axis=1) if audio.shape[1] > 1 else audio[:, 0]
-                return np.clip(mono.astype(np.float32), -1.0, 1.0)
+                return trim_tts_silence(np.clip(mono.astype(np.float32), -1.0, 1.0), sample_rate=sr)
         except Exception as exc:
             is_retryable = isinstance(exc, aiohttp.ClientError) or (
                 isinstance(no_audio_cls, type) and isinstance(exc, no_audio_cls)
             )
             if not is_retryable or attempt >= max_attempts:
                 raise
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.15 * attempt)
         finally:
             if not connector.closed:
                 try:

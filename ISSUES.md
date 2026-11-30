@@ -67,3 +67,17 @@ Agents: read this alongside [PROGRESS.md](PROGRESS.md) when touching audio strea
   1. `_window_blocked` in `streaming/server.py` now waits for `w_end + max_chunk_sec + 0.5s` (lookahead coverage) plus any overlapping `in_flight` TTS tasks before emitting each `1.0s` PCM window.
   2. Live WebSocket worker uses snappier chunking (`min_chunk_sec=1.0`, `max_chunk_sec=2.2`, `min_silence_ms=280`, `short_pause_ms=420`, `concurrency=6`), raising `Video_Project_1` from `1/9` -> `8/10` dubbed at `6.0s` buffer.
   3. Defaulted Web Player pre-roll buffer to `6.0s` (`STREAM_WEB_BUFFER_DELAY_SEC = 6.0`, slider `3.5–8.0s`), enabled **"Separate music & vocals (Demucs)"** by default on upload, and added `POST /api/separate/{clip_name}` (**Separate M&E** button) for existing uploads while unloading `ModelPool` cleanly so Demucs stays within `4 GB` VRAM.
+
+---
+
+## ISSUE-007 — Chrome Web Audio `audioOrigin` race & `edge-tts` lead/trail silence
+- **Affected:** `streaming/static/index.html`, `streaming/worker.py`, `streaming/server.py`
+- **Symptoms:** Even when backend rendered 10/10 dubbed clauses in `debug_ws_mix.wav`, Chrome playback still skipped windows after the first `6.0s` (`seq >= 6`) or clipped short dialogue lines (`0.3s–0.6s`).
+- **Root Causes:**
+  1. `startSyncedPlayback()` set `playStarted = true` **before** `await video.play()`, leaving `audioOrigin = 0` (or stale) while remaining `seq >= 6` chunks raced in over localhost WebSocket and called `src.start(0 + startSec)` in the past. Also `ws.onmessage` was `async`, allowing metadata + binary frames to interleave around `await`.
+  2. `edge-tts` MP3 streams included ~`230–255 ms` of leading silence and ~`800–1100 ms` of trailing silence, consuming tight dialogue slots before actual speech even began.
+  3. `GET /` lacked `Cache-Control: no-store`, letting the browser reuse stale `index.html`.
+- **Fixes:**
+  1. Made `ws.onmessage` synchronous with a `sessionId` guard and gated `scheduleBuffer` on `audioClockLocked` (set **after** `await video.play()` assigns `audioOrigin`), plus safe offset scheduling (`src.start(now, offset)`) if a chunk arrives slightly late.
+  2. Added `trim_tts_silence()` (`20 ms` safety pad) inside `_synthesize_edge_48k` and bumped `max_attempts=3`.
+  3. Added `Cache-Control: no-store` to `GET /`.

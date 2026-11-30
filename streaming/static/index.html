@@ -240,6 +240,8 @@
     let activeSources = [];
     let subtitles = [];
     let playStarted = false;
+    let audioClockLocked = false;
+    let sessionId = 0;
     let audioOrigin = 0;
     let bufferedSec = 0;
     let targetBufferSec = 6.0;
@@ -394,30 +396,47 @@
     }
 
     function scheduleBuffer(audioBuf, startSec) {
-      if (!playStarted) {
+      if (!audioClockLocked) {
         queuedBuffers.push({ audioBuf, startSec });
         return;
       }
+      const when = audioOrigin + startSec;
+      const now = audioCtx.currentTime;
       const src = audioCtx.createBufferSource();
       src.buffer = audioBuf;
       src.connect(audioCtx.destination);
-      src.start(audioOrigin + startSec);
+      if (when >= now - 0.01) {
+        src.start(Math.max(when, now));
+      } else {
+        const offset = now - when;
+        if (offset < audioBuf.duration - 0.02) {
+          src.start(now, offset);
+        } else {
+          return;
+        }
+      }
       activeSources.push(src);
     }
 
-    async function startSyncedPlayback() {
-      if (playStarted) return;
+    async function startSyncedPlayback(expectedSessionId) {
+      if (playStarted || expectedSessionId !== sessionId) return;
       playStarted = true;
+      audioClockLocked = false;
       bufferOverlay.classList.remove("active");
       mState.textContent = "Playing";
 
       if (audioCtx.state === "suspended") {
         await audioCtx.resume();
       }
+      if (!playStarted || expectedSessionId !== sessionId) return;
+
       video.currentTime = 0;
       await video.play().catch(() => {});
-      // Lock Web Audio origin strictly to the moment HTML5 video advances frame 0.
+      if (!playStarted || expectedSessionId !== sessionId) return;
+
+      // Lock Web Audio origin ONLY AFTER video.play() resolves; chunks arriving mid-await stay queued.
       audioOrigin = audioCtx.currentTime - video.currentTime;
+      audioClockLocked = true;
 
       for (const item of queuedBuffers) {
         scheduleBuffer(item.audioBuf, item.startSec);
@@ -429,7 +448,7 @@
     function startTickLoop() {
       cancelAnimationFrame(rafId);
       function tick() {
-        if (!playStarted) return;
+        if (!playStarted || !audioClockLocked) return;
         const t = video.currentTime;
         const audioElapsed = Math.max(0, audioCtx.currentTime - audioOrigin);
         const diffMs = Math.round((t - audioElapsed) * 1000);
@@ -459,7 +478,10 @@
     }
 
     function stopPlayback() {
+      sessionId += 1;
       playStarted = false;
+      audioClockLocked = false;
+      audioOrigin = 0;
       cancelAnimationFrame(rafId);
       if (ws) { try { ws.close(); } catch (_) {} ws = null; }
       for (const s of activeSources) { try { s.stop(); } catch (_) {} }
@@ -486,6 +508,7 @@
       const clip = clipSelect.value;
       if (!clip) return;
       stopPlayback();
+      const activeSession = sessionId;
 
       playBtn.disabled = true;
       stopBtn.disabled = false;
@@ -503,13 +526,16 @@
       } else if (audioCtx.state === "suspended") {
         await audioCtx.resume();
       }
+      if (activeSession !== sessionId) return;
 
       const proto = location.protocol === "https:" ? "wss" : "ws";
       const wsUrl = `${proto}://${location.host}/ws/dub/${encodeURIComponent(clip)}?buffer_delay=${targetBufferSec}&tts=${encodeURIComponent(ttsSelect.value)}`;
       ws = new WebSocket(wsUrl);
       ws.binaryType = "arraybuffer";
 
-      ws.onmessage = async (ev) => {
+      // Keep onmessage strictly synchronous so JSON headers and binary PCM frames never interleave.
+      ws.onmessage = (ev) => {
+        if (activeSession !== sessionId) return;
         if (typeof ev.data === "string") {
           const msg = JSON.parse(ev.data);
           if (msg.type === "init") {
@@ -532,7 +558,7 @@
           } else if (msg.type === "ready") {
             bufferedSec = Math.max(bufferedSec, msg.buffered_sec);
             bufferBar.style.width = "100%";
-            await startSyncedPlayback();
+            startSyncedPlayback(activeSession).catch(() => {});
           } else if (msg.type === "audio_chunk") {
             pendingAudioMeta = msg;
           } else if (msg.type === "done") {

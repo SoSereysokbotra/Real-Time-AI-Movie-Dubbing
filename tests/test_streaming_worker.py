@@ -24,6 +24,7 @@ from streaming.worker import (
     WordToken,
     process_wav_stream,
     render_mixed_timeline,
+    trim_tts_silence,
 )
 
 WIN = config.STREAM_VAD_WINDOW_SAMPLES
@@ -296,3 +297,13 @@ def test_async_ten_minute_stream_meets_delay_and_zero_drift() -> None:
     assert summary.clauses_total >= 190
     assert summary.avg_delay_sec <= config.STREAM_MAX_AVG_DELAY_SEC
     assert rendered is not None and len(rendered) == 600 * config.MIX_SAMPLE_RATE
+
+
+def test_trim_tts_silence_removes_dead_lead_and_tail_with_pad() -> None:
+    sr = config.MIX_SAMPLE_RATE
+    lead = np.zeros(int(0.25 * sr), dtype=np.float32)
+    voice = 0.25 * np.ones(int(0.50 * sr), dtype=np.float32)
+    tail = np.zeros(int(1.00 * sr), dtype=np.float32)
+    trimmed = trim_tts_silence(np.concatenate([lead, voice, tail]), sample_rate=sr, pad_ms=20)
+    # 0.50s voice + 0.04s total pad = 0.54s (far shorter than 1.75s input).
+    assert abs(len(trimmed) / sr - 0.54) < 0.01

@@ -494,7 +494,10 @@ def create_app(
     async def index() -> HTMLResponse:
         if not STATIC_INDEX_HTML.exists():
             raise HTTPException(status_code=500, detail="Player UI HTML not found")
-        return HTMLResponse(STATIC_INDEX_HTML.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            STATIC_INDEX_HTML.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
