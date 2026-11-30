@@ -1,6 +1,7 @@
 """Phase 5 FastAPI + WebSocket server for the local synced Khmer dubbing web player.
 
-Serves the minimal HTML5 player UI, sample MP4 streams, and a live WebSocket
+Serves the minimal HTML5 player UI, sample & uploaded video streams, an upload
+endpoint (with optional Demucs vocal/M&E separation), and a live WebSocket
 that pushes 1.0s 48 kHz stereo PCM audio windows + Khmer subtitles ahead of
 playback so the player pre-rolls (~4.5s) and plays without drift.
 """
@@ -13,17 +14,19 @@ from dataclasses import dataclass
 import logging
 import math
 from pathlib import Path
+import re
+import shutil
 import sys
-import time
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 import numpy as np
 import soundfile as sf
 
 from pipeline import config
-from pipeline.audio_io import extract_audio
+from pipeline.audio_io import extract_audio, to_asr_wav
+from pipeline.separation import separate_audio
 from streaming.ring_buffer import iter_wav_frames
 from streaming.worker import (
     DeadlineController,
@@ -39,10 +42,19 @@ from streaming.worker import (
 log = logging.getLogger(__name__)
 STATIC_INDEX_HTML = Path(__file__).resolve().parent / "static" / "index.html"
 
+_VIDEO_MEDIA_TYPES = {
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+}
+_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9_-]+")
+
 
 @dataclass(frozen=True)
 class ClipAssets:
-    """Resolved video and audio paths for a sample clip."""
+    """Resolved video and audio paths for a sample or uploaded clip."""
 
     name: str
     video_path: Path
@@ -90,30 +102,68 @@ class ModelPool:
             self.translator = None
 
 
-def _validate_clip_path(clip_name: str, samples_dir: Path = config.SAMPLES_DIR) -> Path:
-    """Resolve safe sample clip stem to its .mp4 path, rejecting traversal or unknown names."""
+def _validate_clip_path(
+    clip_name: str,
+    samples_dir: Path = config.SAMPLES_DIR,
+    uploads_dir: Path = config.UPLOADS_DIR,
+) -> tuple[Path, str]:
+    """Resolve safe clip stem across samples_dir and uploads_dir, rejecting path traversal."""
     if not clip_name or any(ch in clip_name for ch in ("/", "\\", "..")):
         raise HTTPException(status_code=404, detail=f"Invalid clip name: {clip_name}")
     stem = Path(clip_name).stem
-    candidate = (samples_dir / f"{stem}.mp4").resolve()
-    base = samples_dir.resolve()
-    if not candidate.is_relative_to(base) or not candidate.exists():
-        raise HTTPException(status_code=404, detail=f"Sample clip not found: {clip_name}")
+
+    for directory, source in ((samples_dir, "sample"), (uploads_dir, "uploaded")):
+        if not directory.exists():
+            continue
+        base = directory.resolve()
+        for ext in config.ALLOWED_VIDEO_EXTENSIONS:
+            candidate = (directory / f"{stem}{ext}").resolve()
+            if candidate.is_relative_to(base) and candidate.exists():
+                return candidate, source
+
+    raise HTTPException(status_code=404, detail=f"Clip not found: {clip_name}")
+
+
+def _sanitize_upload_stem(
+    raw_filename: str,
+    dirs_to_check: Sequence[Path],
+) -> str:
+    """Produce a safe, collision-free clip stem for an uploaded file."""
+    cleaned = _SAFE_STEM_RE.sub("_", Path(raw_filename).stem).strip("_") or "uploaded_clip"
+    existing_stems: set[str] = set()
+    for folder in dirs_to_check:
+        if folder.exists():
+            for ext in config.ALLOWED_VIDEO_EXTENSIONS:
+                for p in folder.glob(f"*{ext}"):
+                    existing_stems.add(p.stem.lower())
+
+    candidate = cleaned
+    suffix = 2
+    while candidate.lower() in existing_stems:
+        candidate = f"{cleaned}_{suffix}"
+        suffix += 1
     return candidate
 
 
 def _prepare_clip_assets(
     clip_name: str,
     samples_dir: Path = config.SAMPLES_DIR,
+    uploads_dir: Path = config.UPLOADS_DIR,
     output_dir: Path = config.OUTPUT_DIR,
 ) -> ClipAssets:
     """Ensure 16 kHz / 48 kHz WAV tracks exist for clip_name and prefer clean vocals + M&E."""
-    video_path = _validate_clip_path(clip_name, samples_dir=samples_dir)
+    video_path, _source = _validate_clip_path(
+        clip_name, samples_dir=samples_dir, uploads_dir=uploads_dir
+    )
     clip_out = output_dir / video_path.stem
     audio_16k = clip_out / "audio_16k.wav"
     audio_48k = clip_out / "audio_48k.wav"
     if not audio_16k.exists() or not audio_48k.exists():
-        audio_16k, audio_48k = extract_audio(video_path, clip_out)
+        extracted = extract_audio(video_path, clip_out)
+        audio_16k = extracted.wav_16k
+        audio_48k = extracted.wav_48k
+        if extracted.vocals_wav is not None and not (clip_out / "vocals_16k.wav").exists():
+            to_asr_wav(extracted.vocals_wav, clip_out / "vocals_16k.wav")
 
     vocals_16k = clip_out / "vocals_16k.wav"
     no_vocals = clip_out / "no_vocals.wav"
@@ -132,25 +182,36 @@ def _prepare_clip_assets(
 
 def _list_clips(
     samples_dir: Path = config.SAMPLES_DIR,
+    uploads_dir: Path = config.UPLOADS_DIR,
     output_dir: Path = config.OUTPUT_DIR,
 ) -> list[dict[str, Any]]:
-    """List sample MP4 clips in data/samples/ with cached duration/M&E readiness metadata."""
-    if not samples_dir.exists():
-        return []
+    """List sample and uploaded videos with cached duration and M&E separation status."""
     items: list[dict[str, Any]] = []
-    for mp4 in sorted(samples_dir.glob("*.mp4")):
-        clip_out = output_dir / mp4.stem
-        audio_48k = clip_out / "audio_48k.wav"
-        dur = round(float(sf.info(audio_48k).duration), 2) if audio_48k.exists() else None
-        items.append(
-            {
-                "name": mp4.stem,
-                "filename": mp4.name,
-                "duration_sec": dur,
-                "has_vocals": (clip_out / "vocals_16k.wav").exists(),
-                "has_bg": (clip_out / "no_vocals.wav").exists(),
-            }
+    seen: set[str] = set()
+    for folder, source in ((samples_dir, "sample"), (uploads_dir, "uploaded")):
+        if not folder.exists():
+            continue
+        videos = sorted(
+            p for p in folder.iterdir()
+            if p.is_file() and p.suffix.lower() in config.ALLOWED_VIDEO_EXTENSIONS
         )
+        for vid in videos:
+            if vid.stem in seen:
+                continue
+            seen.add(vid.stem)
+            clip_out = output_dir / vid.stem
+            audio_48k = clip_out / "audio_48k.wav"
+            dur = round(float(sf.info(audio_48k).duration), 2) if audio_48k.exists() else None
+            items.append(
+                {
+                    "name": vid.stem,
+                    "filename": vid.name,
+                    "source": source,
+                    "duration_sec": dur,
+                    "has_vocals": (clip_out / "vocals_16k.wav").exists(),
+                    "has_bg": (clip_out / "no_vocals.wav").exists(),
+                }
+            )
     return items
 
 
@@ -203,17 +264,15 @@ async def _run_dub_websocket(
     ingested_sec = 0.0
     ingest_done = False
     ready_wall: float | None = None
+    n_consumers = max(1, controller._sem._value)
 
     async def _notify() -> None:
         async with cond:
             cond.notify_all()
 
-    n_consumers = max(1, controller._sem._value)
-
     async def _producer() -> None:
         nonlocal ingested_sec, ingest_done
         for frame in frames:
-            # Keep producer comfortably ahead of playback without flooding remote edge-tts.
             while True:
                 base_wall = ready_wall if ready_wall is not None else t0
                 play_est = max(0.0, loop.time() - base_wall)
@@ -297,7 +356,6 @@ async def _run_dub_websocket(
                         if (loop.time() - t0) >= (w_start + buffer_delay_sec):
                             break
 
-            # Emit subtitles whose start falls inside this window cleanly before the audio buffer.
             ordered_events = [resolved_events[k] for k in sorted(resolved_events)]
             for ev in ordered_events:
                 if ev.clause_id not in sent_subtitles and ev.start < w_end:
@@ -379,28 +437,39 @@ def create_app(
     preload_models: bool = True,
     samples_dir: Path = config.SAMPLES_DIR,
     output_dir: Path = config.OUTPUT_DIR,
+    uploads_dir: Path | None = None,
     worker_factory: Callable[[dict[str, str], dict[str, str]], StreamingWorker] | None = None,
 ) -> FastAPI:
     """Create configured FastAPI app for the local synced web player."""
+    resolved_uploads = uploads_dir if uploads_dir is not None else (output_dir / "uploads")
     pool = ModelPool(preload=preload_models)
+    bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn_bg_preload() -> None:
+        if not (pool.preload and worker_factory is None and not pool.is_ready):
+            return
+
+        async def _bg_load() -> None:
+            await pool.get_models()
+            log.info("[server] GPU models ready")
+
+        task = asyncio.create_task(_bg_load())
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        preload_task: asyncio.Task | None = None
         if pool.preload and worker_factory is None:
             log.info("[server] starting background Whisper + NLLB GPU preload...")
-
-            async def _bg_load() -> None:
-                await pool.get_models()
-                log.info("[server] GPU models ready")
-
-            preload_task = asyncio.create_task(_bg_load())
+            _spawn_bg_preload()
         try:
             yield
         finally:
-            if preload_task is not None and not preload_task.done():
-                preload_task.cancel()
-                await asyncio.gather(preload_task, return_exceptions=True)
+            for t in list(bg_tasks):
+                if not t.done():
+                    t.cancel()
+            if bg_tasks:
+                await asyncio.gather(*list(bg_tasks), return_exceptions=True)
             pool.close()
 
     app = FastAPI(title="Angkoro Real-Time Khmer Dub Player", lifespan=lifespan)
@@ -425,12 +494,91 @@ def create_app(
 
     @app.get("/api/clips")
     async def clips() -> list[dict[str, Any]]:
-        return _list_clips(samples_dir=samples_dir, output_dir=output_dir)
+        return _list_clips(
+            samples_dir=samples_dir, uploads_dir=resolved_uploads, output_dir=output_dir
+        )
 
     @app.get("/api/video/{clip_name}")
     async def video(clip_name: str) -> FileResponse:
-        video_path = _validate_clip_path(clip_name, samples_dir=samples_dir)
-        return FileResponse(video_path, media_type="video/mp4")
+        video_path, _source = _validate_clip_path(
+            clip_name, samples_dir=samples_dir, uploads_dir=resolved_uploads
+        )
+        media_type = _VIDEO_MEDIA_TYPES.get(video_path.suffix.lower(), "video/mp4")
+        return FileResponse(video_path, media_type=media_type)
+
+    @app.post("/api/upload")
+    async def upload_video(
+        file: UploadFile = File(...),
+        separate: bool = Form(False),
+    ) -> dict[str, Any]:
+        raw_name = file.filename or ""
+        ext = Path(raw_name).suffix.lower()
+        if ext not in config.ALLOWED_VIDEO_EXTENSIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file format '{ext or '(none)'}'. Allowed: {', '.join(config.ALLOWED_VIDEO_EXTENSIONS)}",
+            )
+
+        resolved_uploads.mkdir(parents=True, exist_ok=True)
+        clip_slug = _sanitize_upload_stem(raw_name, (samples_dir, resolved_uploads))
+        dst_path = resolved_uploads / f"{clip_slug}{ext}"
+        clip_out = output_dir / clip_slug
+
+        max_bytes = config.MAX_UPLOAD_MB * 1024 * 1024
+        written = 0
+        try:
+            with dst_path.open("wb") as fh:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"Upload exceeds {config.MAX_UPLOAD_MB} MB limit.",
+                        )
+                    fh.write(chunk)
+
+            if written == 0:
+                raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
+
+            extracted = await asyncio.to_thread(extract_audio, dst_path, clip_out)
+            if extracted.vocals_wav is not None and not (clip_out / "vocals_16k.wav").exists():
+                await asyncio.to_thread(
+                    to_asr_wav, extracted.vocals_wav, clip_out / "vocals_16k.wav"
+                )
+
+            if separate and extracted.no_vocals_wav is None:
+                # Temporarily unload streaming models so Demucs has full 4 GB VRAM without OOM.
+                async with pool.load_lock:
+                    was_loaded = pool.is_ready
+                    if was_loaded:
+                        pool.close()
+                    stems = await asyncio.to_thread(separate_audio, extracted.wav_48k, clip_out)
+                    await asyncio.to_thread(to_asr_wav, stems.vocals_wav, clip_out / "vocals_16k.wav")
+                if was_loaded or pool.preload:
+                    _spawn_bg_preload()
+
+            return {
+                "name": clip_slug,
+                "filename": dst_path.name,
+                "source": "uploaded",
+                "duration_sec": round(float(extracted.info.duration), 2),
+                "has_vocals": (clip_out / "vocals_16k.wav").exists(),
+                "has_bg": (clip_out / "no_vocals.wav").exists(),
+            }
+        except HTTPException:
+            dst_path.unlink(missing_ok=True)
+            shutil.rmtree(clip_out, ignore_errors=True)
+            raise
+        except Exception as exc:
+            dst_path.unlink(missing_ok=True)
+            shutil.rmtree(clip_out, ignore_errors=True)
+            log.exception("[server] failed processing uploaded video '%s'", raw_name)
+            raise HTTPException(status_code=400, detail=f"Failed to process video: {exc}") from exc
+        finally:
+            await file.close()
 
     @app.websocket("/ws/dub/{clip_name}")
     async def ws_dub(
@@ -445,7 +593,7 @@ def create_app(
 
         try:
             assets = await asyncio.to_thread(
-                _prepare_clip_assets, clip_name, samples_dir, output_dir
+                _prepare_clip_assets, clip_name, samples_dir, resolved_uploads, output_dir
             )
             glossary_terms, glossary_rels = config.load_glossary(clip_name=assets.name)
             if worker_factory is not None:

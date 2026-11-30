@@ -116,6 +116,21 @@
       margin-right: 6px; background: rgba(63, 185, 80, 0.16); color: var(--accent);
     }
     .tier-badge.fallback { background: rgba(210, 153, 34, 0.18); color: var(--warn); }
+    .upload-bar {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: end;
+      background: var(--surface); border: 1px dashed var(--border); border-radius: 10px;
+      padding: 12px 14px; margin-bottom: 12px;
+    }
+    .upload-bar input[type="file"] {
+      color: var(--text); font-size: 0.85rem; padding: 5px 0;
+    }
+    .check-label {
+      display: inline-flex; align-items: center; gap: 6px; font-size: 0.84rem;
+      color: var(--text); cursor: pointer; padding-bottom: 6px;
+    }
+    button.secondary { background: #238636; color: #fff; }
+    button.secondary:hover:not(:disabled) { background: #2ea043; }
+    .upload-status { font-size: 0.83rem; color: var(--muted); padding-bottom: 7px; }
   </style>
 </head>
 <body>
@@ -124,6 +139,19 @@
       <h1>Angkoro — Live Khmer Movie Dub Player</h1>
       <div class="badge"><span id="health-dot" class="dot"></span><span id="health-text">Checking server...</span></div>
     </header>
+
+    <div class="upload-bar">
+      <div class="field" style="min-width: 240px;">
+        <label for="upload-file">Upload your own video (.mp4, .mov, .webm, .mkv)</label>
+        <input id="upload-file" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v" />
+      </div>
+      <label class="check-label">
+        <input id="upload-separate" type="checkbox" />
+        Separate music &amp; vocals (Demucs, ~5-15s)
+      </label>
+      <button id="upload-btn" class="secondary">Upload &amp; Process</button>
+      <span id="upload-status" class="upload-status"></span>
+    </div>
 
     <div class="controls">
       <div class="field">
@@ -198,6 +226,10 @@
     const mSync = document.getElementById("m-sync");
     const mCounts = document.getElementById("m-counts");
     const logPanel = document.getElementById("log-panel");
+    const uploadFile = document.getElementById("upload-file");
+    const uploadSeparate = document.getElementById("upload-separate");
+    const uploadBtn = document.getElementById("upload-btn");
+    const uploadStatus = document.getElementById("upload-status");
 
     let ws = null;
     let audioCtx = null;
@@ -236,7 +268,7 @@
       return health;
     }
 
-    async function loadServerInfo() {
+    async function loadServerInfo(preferredClip = null) {
       try {
         const [, cRes] = await Promise.all([refreshHealth(), fetch("/api/clips")]);
         const clips = await cRes.json();
@@ -245,12 +277,17 @@
         for (const c of clips) {
           const opt = document.createElement("option");
           opt.value = c.name;
-          const tags = [c.duration_sec ? `${c.duration_sec.toFixed(0)}s` : null, c.has_bg ? "M&E ready" : null]
-            .filter(Boolean).join(", ");
+          const tags = [
+            c.source === "uploaded" ? "uploaded" : null,
+            c.duration_sec ? `${c.duration_sec.toFixed(0)}s` : null,
+            c.has_bg ? "M&E ready" : null,
+          ].filter(Boolean).join(", ");
           opt.textContent = tags ? `${c.name} (${tags})` : c.name;
           clipSelect.appendChild(opt);
         }
-        if (clips.some(c => c.name === "clip2_movie_30s")) {
+        if (preferredClip && clips.some(c => c.name === preferredClip)) {
+          clipSelect.value = preferredClip;
+        } else if (clips.some(c => c.name === "clip2_movie_30s")) {
           clipSelect.value = "clip2_movie_30s";
         }
         if (clipSelect.value) {
@@ -261,6 +298,42 @@
         healthText.textContent = "Server unreachable";
       }
     }
+
+    uploadBtn.addEventListener("click", async () => {
+      const chosen = uploadFile.files && uploadFile.files[0];
+      if (!chosen) {
+        uploadStatus.textContent = "Choose a video file first.";
+        return;
+      }
+      stopPlayback();
+      uploadBtn.disabled = true;
+      playBtn.disabled = true;
+      const runSep = !!uploadSeparate.checked;
+      uploadStatus.textContent = runSep
+        ? "Uploading, extracting audio, & separating music/vocals..."
+        : "Uploading & extracting audio...";
+
+      try {
+        const form = new FormData();
+        form.append("file", chosen);
+        form.append("separate", runSep ? "true" : "false");
+        const res = await fetch("/api/upload", { method: "POST", body: form });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Upload failed");
+        }
+        await loadServerInfo(data.name);
+        await refreshHealth();
+        uploadFile.value = "";
+        uploadStatus.textContent = `Ready: ${data.name} (${data.duration_sec}s${data.has_bg ? ", M&E ready" : ""})`;
+        appendLog(`Uploaded <strong>${data.name}</strong> (${data.duration_sec}s) — press <strong>Play Khmer Dub</strong> to watch live Khmer translation.`);
+      } catch (err) {
+        uploadStatus.textContent = `Upload error: ${err.message}`;
+      } finally {
+        uploadBtn.disabled = false;
+        playBtn.disabled = false;
+      }
+    });
 
     clipSelect.addEventListener("change", () => {
       stopPlayback();

@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import numpy as np
 import pytest
 
 from pipeline import config
+from pipeline.separation import SeparatedStems
+from streaming import server as server_mod
 from streaming.ring_buffer import StreamingSileroVAD, StreamingVADChunker
 from streaming.server import create_app
 from streaming.worker import StreamingWorker, WordToken
@@ -126,3 +129,86 @@ def test_websocket_streams_ready_subtitles_and_exact_48k_audio(server_fixture) -
     assert done["dubbed_count"] == 1
     # 4.0s * 48000 samples/s * 2 channels * 2 bytes/sample = 768,000 bytes exact (zero drift).
     assert pcm_bytes == 4 * 48_000 * 2 * 2
+
+
+def test_upload_video_extracts_audio_dedupes_and_handles_separation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    samples_dir = tmp_path / "samples"
+    output_dir = tmp_path / "output"
+    samples_dir.mkdir()
+    (samples_dir / "clip_test_4s.mp4").write_bytes(b"ftypmp42")
+
+    def fake_extract(video_path: Path, out_dir: Path | None = None):
+        target = out_dir or (output_dir / video_path.stem)
+        w16 = target / "audio_16k.wav"
+        w48 = target / "audio_48k.wav"
+        _write_pcm16_wav(w16, np.zeros(2 * 16_000, dtype=np.float32), 16_000, 1)
+        _write_pcm16_wav(w48, np.zeros((2 * 48_000, 2), dtype=np.float32), 48_000, 2)
+        return SimpleNamespace(
+            wav_16k=w16,
+            wav_48k=w48,
+            info=SimpleNamespace(duration=2.0, sample_rate=48_000, channels=2, codec_name="aac"),
+            vocals_wav=None,
+            no_vocals_wav=None,
+        )
+
+    def fake_separate(wav_48k: Path, out_dir: Path | None = None) -> SeparatedStems:
+        target = out_dir or wav_48k.parent
+        voc = target / "vocals.wav"
+        no_voc = target / "no_vocals.wav"
+        _write_pcm16_wav(voc, np.zeros((2 * 48_000, 2), dtype=np.float32), 48_000, 2)
+        _write_pcm16_wav(no_voc, np.zeros((2 * 48_000, 2), dtype=np.float32), 48_000, 2)
+        return SeparatedStems(vocals_wav=voc, no_vocals_wav=no_voc)
+
+    def fake_to_asr(src_audio: Path, dst_16k: Path) -> Path:
+        _write_pcm16_wav(dst_16k, np.zeros(2 * 16_000, dtype=np.float32), 16_000, 1)
+        return dst_16k
+
+    monkeypatch.setattr(server_mod, "extract_audio", fake_extract)
+    monkeypatch.setattr(server_mod, "separate_audio", fake_separate)
+    monkeypatch.setattr(server_mod, "to_asr_wav", fake_to_asr)
+
+    app = create_app(preload_models=False, samples_dir=samples_dir, output_dir=output_dir)
+    with TestClient(app) as client:
+        # 1. Invalid extension & empty file rejected cleanly.
+        bad_ext = client.post("/api/upload", files={"file": ("notes.txt", b"hello", "text/plain")})
+        assert bad_ext.status_code == 400
+        bad_empty = client.post("/api/upload", files={"file": ("empty.mp4", b"", "video/mp4")})
+        assert bad_empty.status_code == 400
+
+        # 2. First upload saves under uploads/ (never samples_dir) and returns clip metadata.
+        r1 = client.post(
+            "/api/upload",
+            files={"file": ("my movie clip!.mp4", b"fake-mp4-data", "video/mp4")},
+            data={"separate": "false"},
+        )
+        assert r1.status_code == 200
+        d1 = r1.json()
+        assert d1["name"] == "my_movie_clip"
+        assert d1["source"] == "uploaded"
+        assert d1["duration_sec"] == 2.0
+        assert d1["has_bg"] is False
+        assert (output_dir / "uploads" / "my_movie_clip.mp4").exists()
+        assert not (samples_dir / "my_movie_clip.mp4").exists()
+
+        # 3. Uploading same filename again increments suffix and optional separation creates stems.
+        r2 = client.post(
+            "/api/upload",
+            files={"file": ("my_movie_clip.mp4", b"fake-mp4-data-2", "video/mp4")},
+            data={"separate": "true"},
+        )
+        assert r2.status_code == 200
+        d2 = r2.json()
+        assert d2["name"] == "my_movie_clip_2"
+        assert d2["has_vocals"] is True
+        assert d2["has_bg"] is True
+
+        # 4. Both uploaded clips appear in /api/clips and stream over /api/video/{name}.
+        clips = client.get("/api/clips").json()
+        names = [c["name"] for c in clips]
+        assert "clip_test_4s" in names
+        assert "my_movie_clip" in names
+        assert "my_movie_clip_2" in names
+        assert client.get("/api/video/my_movie_clip").status_code == 200

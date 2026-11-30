@@ -13,6 +13,7 @@ DATA_DIR = REPO_ROOT / "data"
 SAMPLES_DIR = DATA_DIR / "samples"
 GLOSSARIES_DIR = DATA_DIR / "glossaries"
 OUTPUT_DIR = REPO_ROOT / "output"
+UPLOADS_DIR = OUTPUT_DIR / "uploads"
 
 # Audio sample rates & channel layout (AGENTS.md §6).
 ASR_SAMPLE_RATE = 16_000   # Speech models (Whisper, VAD, diarization) expect 16 kHz mono.
@@ -116,6 +117,8 @@ STREAM_CROSSFADE_MS = 60                 # Smooth fade when crossfading back to 
 STREAM_WS_WINDOW_SEC = 1.0               # Progressive 48 kHz PCM window pushed per WebSocket frame.
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8000
+ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")
+MAX_UPLOAD_MB = 500
 
 
 def clip_output_dir(video_path: Path) -> Path:
