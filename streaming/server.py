@@ -27,7 +27,7 @@ import soundfile as sf
 from pipeline import config
 from pipeline.audio_io import extract_audio, to_asr_wav
 from pipeline.separation import separate_audio
-from streaming.ring_buffer import iter_wav_frames
+from streaming.ring_buffer import StreamingVADChunker, iter_wav_frames
 from streaming.worker import (
     DeadlineController,
     PlaybackEvent,
@@ -240,6 +240,7 @@ async def _run_dub_websocket(
 
     controller = DeadlineController(
         buffer_delay_sec=buffer_delay_sec,
+        concurrency=config.STREAM_LIVE_TTS_CONCURRENCY,
         glossary_terms=glossary_terms,
         fast_tts_fn=(_synthetic_tts if tts_mode == "synthetic" else None),
     )
@@ -265,6 +266,9 @@ async def _run_dub_websocket(
     ingest_done = False
     ready_wall: float | None = None
     n_consumers = max(1, controller._sem._value)
+    max_chunk_sec = worker.chunker.max_chunk_samples / worker.chunker.sample_rate
+    # Wait past each window by max_chunk_sec + pause pad so late-flushed VAD chunks still land in their opening window.
+    lookahead_pad = max_chunk_sec + 0.5
 
     async def _notify() -> None:
         async with cond:
@@ -276,7 +280,7 @@ async def _run_dub_websocket(
             while True:
                 base_wall = ready_wall if ready_wall is not None else t0
                 play_est = max(0.0, loop.time() - base_wall)
-                if ingested_sec <= play_est + buffer_delay_sec + 6.0:
+                if ingested_sec <= play_est + buffer_delay_sec + lookahead_pad + 4.0:
                     break
                 await asyncio.sleep(0.2)
 
@@ -312,7 +316,7 @@ async def _run_dub_websocket(
                 ev = await asyncio.to_thread(
                     fit_event_audio_48k,
                     ev,
-                    slot + 0.5,
+                    slot + 1.2,
                     apply_atempo=(ev.speed_ratio > 1.005),
                 )
             resolved_events[ev.clause_id] = ev
@@ -321,7 +325,7 @@ async def _run_dub_websocket(
             await _notify()
 
     def _window_blocked(w_start: float, w_end: float) -> bool:
-        target_in = min(total_dur, w_end + 0.35)
+        target_in = min(total_dur, w_end + lookahead_pad)
         if not ingest_done and ingested_sec < target_in:
             return True
         for cid in list(in_flight):
@@ -346,12 +350,12 @@ async def _run_dub_websocket(
             async with cond:
                 while _window_blocked(w_start, w_end):
                     wait_left = (t0 + w_start + buffer_delay_sec) - loop.time()
-                    if wait_left <= 0.0 and (ingest_done or ingested_sec >= min(total_dur, w_end)):
+                    if wait_left <= 0.0 and (ingest_done or ingested_sec >= min(total_dur, w_end + 0.5)):
                         break
                     try:
                         await asyncio.wait_for(cond.wait(), timeout=max(0.05, min(wait_left, 0.25)))
                     except asyncio.TimeoutError:
-                        if not ingest_done and ingested_sec < min(total_dur, w_end):
+                        if not ingest_done and ingested_sec < min(total_dur, w_end + 0.5):
                             continue
                         if (loop.time() - t0) >= (w_start + buffer_delay_sec):
                             break
@@ -475,6 +479,17 @@ def create_app(
     app = FastAPI(title="Angkoro Real-Time Khmer Dub Player", lifespan=lifespan)
     app.state.pool = pool
 
+    async def _separate_clip_stems(wav_48k: Path, clip_out: Path) -> None:
+        """Unload streaming GPU models during Demucs so peak stays well under 4 GB VRAM."""
+        async with pool.load_lock:
+            was_loaded = pool.is_ready
+            if was_loaded:
+                pool.close()
+            stems = await asyncio.to_thread(separate_audio, wav_48k, clip_out)
+            await asyncio.to_thread(to_asr_wav, stems.vocals_wav, clip_out / "vocals_16k.wav")
+        if was_loaded or pool.preload:
+            _spawn_bg_preload()
+
     @app.get("/", response_class=HTMLResponse)
     async def index() -> HTMLResponse:
         if not STATIC_INDEX_HTML.exists():
@@ -488,7 +503,7 @@ def create_app(
             "models_ready": bool(worker_factory is not None or pool.is_ready),
             "sample_rate": config.MIX_SAMPLE_RATE,
             "channels": config.MIX_CHANNELS,
-            "buffer_delay_sec": config.STREAM_BUFFER_DELAY_SEC,
+            "buffer_delay_sec": config.STREAM_WEB_BUFFER_DELAY_SEC,
             "window_sec": config.STREAM_WS_WINDOW_SEC,
         }
 
@@ -506,10 +521,24 @@ def create_app(
         media_type = _VIDEO_MEDIA_TYPES.get(video_path.suffix.lower(), "video/mp4")
         return FileResponse(video_path, media_type=media_type)
 
+    @app.post("/api/separate/{clip_name}")
+    async def separate_existing_clip(clip_name: str) -> dict[str, Any]:
+        assets = await asyncio.to_thread(
+            _prepare_clip_assets, clip_name, samples_dir, resolved_uploads, output_dir
+        )
+        clip_out = output_dir / assets.name
+        if not (clip_out / "no_vocals.wav").exists() or not (clip_out / "vocals_16k.wav").exists():
+            await _separate_clip_stems(assets.orig_wav_48k, clip_out)
+        return {
+            "name": assets.name,
+            "has_vocals": (clip_out / "vocals_16k.wav").exists(),
+            "has_bg": (clip_out / "no_vocals.wav").exists(),
+        }
+
     @app.post("/api/upload")
     async def upload_video(
         file: UploadFile = File(...),
-        separate: bool = Form(False),
+        separate: bool = Form(True),
     ) -> dict[str, Any]:
         raw_name = file.filename or ""
         ext = Path(raw_name).suffix.lower()
@@ -550,15 +579,7 @@ def create_app(
                 )
 
             if separate and extracted.no_vocals_wav is None:
-                # Temporarily unload streaming models so Demucs has full 4 GB VRAM without OOM.
-                async with pool.load_lock:
-                    was_loaded = pool.is_ready
-                    if was_loaded:
-                        pool.close()
-                    stems = await asyncio.to_thread(separate_audio, extracted.wav_48k, clip_out)
-                    await asyncio.to_thread(to_asr_wav, stems.vocals_wav, clip_out / "vocals_16k.wav")
-                if was_loaded or pool.preload:
-                    _spawn_bg_preload()
+                await _separate_clip_stems(extracted.wav_48k, clip_out)
 
             return {
                 "name": clip_slug,
@@ -584,7 +605,7 @@ def create_app(
     async def ws_dub(
         websocket: WebSocket,
         clip_name: str,
-        buffer_delay: float = config.STREAM_BUFFER_DELAY_SEC,
+        buffer_delay: float = config.STREAM_WEB_BUFFER_DELAY_SEC,
         tts: str = "edge",
     ) -> None:
         await websocket.accept()
@@ -603,9 +624,16 @@ def create_app(
                 terms = list(glossary_terms.keys())
                 whisper.set_prompt_bias(", ".join(terms[:12]) + "." if terms else "")
                 translator.reset_context(glossary_terms=glossary_terms, glossary_rels=glossary_rels)
+                live_chunker = StreamingVADChunker(
+                    min_chunk_sec=config.STREAM_LIVE_CHUNK_MIN_SEC,
+                    max_chunk_sec=config.STREAM_LIVE_CHUNK_MAX_SEC,
+                    min_silence_ms=config.STREAM_LIVE_MIN_SILENCE_MS,
+                    short_pause_ms=config.STREAM_LIVE_SHORT_PAUSE_MS,
+                )
                 worker = StreamingWorker(
                     glossary_terms=glossary_terms,
                     glossary_rels=glossary_rels,
+                    chunker=live_chunker,
                     transcribe_fn=whisper,
                     translator=translator,
                 )

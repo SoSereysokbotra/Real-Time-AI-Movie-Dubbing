@@ -115,6 +115,12 @@ STREAM_CROSSFADE_MS = 60                 # Smooth fade when crossfading back to 
 
 # Phase 5 local synced web player defaults (IMPLEMENTATION_PLAN.md §5).
 STREAM_WS_WINDOW_SEC = 1.0               # Progressive 48 kHz PCM window pushed per WebSocket frame.
+STREAM_LIVE_CHUNK_MIN_SEC = 1.0          # Snappier live player chunks avoid stalling fast dialogue.
+STREAM_LIVE_CHUNK_MAX_SEC = 2.2          # Cap hold time so clauses start TTS well before playback.
+STREAM_LIVE_MIN_SILENCE_MS = 280
+STREAM_LIVE_SHORT_PAUSE_MS = 420
+STREAM_LIVE_TTS_CONCURRENCY = 6          # Parallel edge-tts requests for fast multi-line banter.
+STREAM_WEB_BUFFER_DELAY_SEC = 6.0        # Web player pre-roll gives remote edge-tts (~1-2.6s) room.
 SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8000
 ALLOWED_VIDEO_EXTENSIONS = (".mp4", ".mov", ".mkv", ".webm", ".m4v")

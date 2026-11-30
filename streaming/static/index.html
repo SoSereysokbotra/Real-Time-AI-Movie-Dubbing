@@ -146,7 +146,7 @@
         <input id="upload-file" type="file" accept=".mp4,.mov,.mkv,.webm,.m4v" />
       </div>
       <label class="check-label">
-        <input id="upload-separate" type="checkbox" />
+        <input id="upload-separate" type="checkbox" checked />
         Separate music &amp; vocals (Demucs, ~5-15s)
       </label>
       <button id="upload-btn" class="secondary">Upload &amp; Process</button>
@@ -166,10 +166,11 @@
         </select>
       </div>
       <div class="field">
-        <label for="delay-range">Pre-roll buffer: <span id="delay-label">4.5s</span></label>
-        <input id="delay-range" type="range" min="3.5" max="6.0" step="0.5" value="4.5" />
+        <label for="delay-range">Pre-roll buffer: <span id="delay-label">6.0s</span></label>
+        <input id="delay-range" type="range" min="3.5" max="8.0" step="0.5" value="6.0" />
       </div>
       <button id="play-btn">Play Khmer Dub</button>
+      <button id="separate-btn" class="stop" disabled>Separate M&amp;E</button>
       <button id="stop-btn" class="stop" disabled>Stop</button>
     </div>
 
@@ -179,7 +180,7 @@
       <div id="buffer-overlay" class="buffer-overlay">
         <div id="buffer-title" style="font-size: 1.05rem; font-weight: 600;">Buffering live Khmer dub...</div>
         <div class="progress-track"><div id="buffer-bar" class="progress-fill"></div></div>
-        <div id="buffer-detail" style="font-size: 0.85rem; color: var(--muted);">0.0s / 4.5s</div>
+        <div id="buffer-detail" style="font-size: 0.85rem; color: var(--muted);">0.0s / 6.0s</div>
       </div>
 
       <div class="subtitle-box">
@@ -230,6 +231,7 @@
     const uploadSeparate = document.getElementById("upload-separate");
     const uploadBtn = document.getElementById("upload-btn");
     const uploadStatus = document.getElementById("upload-status");
+    const separateBtn = document.getElementById("separate-btn");
 
     let ws = null;
     let audioCtx = null;
@@ -240,10 +242,22 @@
     let playStarted = false;
     let audioOrigin = 0;
     let bufferedSec = 0;
-    let targetBufferSec = 4.5;
+    let targetBufferSec = 6.0;
     let dubbedCount = 0;
     let fallbackCount = 0;
     let rafId = null;
+    let clipsMeta = {};
+
+    function updateSeparateButton() {
+      const meta = clipsMeta[clipSelect.value];
+      if (!meta || meta.has_bg) {
+        separateBtn.disabled = true;
+        separateBtn.textContent = meta && meta.has_bg ? "M&E Ready" : "Separate M&E";
+      } else {
+        separateBtn.disabled = false;
+        separateBtn.textContent = "Separate M&E";
+      }
+    }
 
     delayRange.addEventListener("input", () => {
       delayLabel.textContent = `${parseFloat(delayRange.value).toFixed(1)}s`;
@@ -273,8 +287,10 @@
         const [, cRes] = await Promise.all([refreshHealth(), fetch("/api/clips")]);
         const clips = await cRes.json();
 
+        clipsMeta = {};
         clipSelect.innerHTML = "";
         for (const c of clips) {
+          clipsMeta[c.name] = c;
           const opt = document.createElement("option");
           opt.value = c.name;
           const tags = [
@@ -293,11 +309,40 @@
         if (clipSelect.value) {
           video.src = `/api/video/${encodeURIComponent(clipSelect.value)}`;
         }
+        updateSeparateButton();
       } catch (err) {
         healthDot.className = "dot error";
         healthText.textContent = "Server unreachable";
       }
     }
+
+    separateBtn.addEventListener("click", async () => {
+      const clip = clipSelect.value;
+      if (!clip) return;
+      stopPlayback();
+      separateBtn.disabled = true;
+      playBtn.disabled = true;
+      uploadBtn.disabled = true;
+      separateBtn.textContent = "Separating...";
+      uploadStatus.textContent = `Running Demucs vocal separation on ${clip}...`;
+      try {
+        const res = await fetch(`/api/separate/${encodeURIComponent(clip)}`, { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.detail || "Separation failed");
+        }
+        await loadServerInfo(clip);
+        await refreshHealth();
+        uploadStatus.textContent = `M&E stems ready for ${clip}!`;
+        appendLog(`Separated music & vocals (Demucs) for <strong>${clip}</strong> — original English voice removed!`);
+      } catch (err) {
+        uploadStatus.textContent = `Separation error: ${err.message}`;
+      } finally {
+        playBtn.disabled = false;
+        uploadBtn.disabled = false;
+        updateSeparateButton();
+      }
+    });
 
     uploadBtn.addEventListener("click", async () => {
       const chosen = uploadFile.files && uploadFile.files[0];
@@ -338,6 +383,7 @@
     clipSelect.addEventListener("change", () => {
       stopPlayback();
       video.src = `/api/video/${encodeURIComponent(clipSelect.value)}`;
+      updateSeparateButton();
     });
 
     function appendLog(html) {
